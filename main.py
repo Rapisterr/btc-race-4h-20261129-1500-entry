@@ -7,8 +7,9 @@ uses only bars already received):
   (fine $100/$200/$300/$500 units, all-in/all-out DP over cash + position
   value with the exact fill model). It trades dips and rips the DP found.
 - Any other bar (the live race window): a causal scalper — dip-buying below
-  the trailing 20-bar high with a bounce gate (no averaging down into a
-  falling knife, lifted in an uptrend vs the 60-bar average), take-profit
+  the trailing 20-bar high with a bounce gate (buys only on a bar that ticked
+  up, never into a still-falling bar; lifted in an uptrend vs the 60-bar
+  average), half size (5 lots) when the 60-bar trend is down, take-profit
   20 bps / stop-loss 100 bps on $100 lots, plus a pace-keeping tick mode
   that guarantees the 20-trade guardrail.
 
@@ -100,6 +101,8 @@ LIVE_DIP_DEN = 2000
 TICK_DIP_NUM = 1999      # tick mode: 5 bps below high
 TICK_DIP_DEN = 2000
 MAX_LOTS = 10
+LOT_CAP_DOWN = 5       # half size when the 60-bar trend is down: a gap down
+                       # then cannot take the full book with it
 LOT_USD = 100
 PACE_RATE = 7            # target one trade per 7 live bars
 RECYCLE_AGE = 15         # desperate mode: recycle a lot idle this many bars
@@ -224,6 +227,11 @@ class Bot:
         behind = self.trades * PACE_RATE < self.n_live
         desperate = self.trades * PACE_RATE < self.n_live - 5 * PACE_RATE
         high = max(self.closes[-LIVE_WIN:])
+        # trend + exposure cap up front: half size when the 60-bar trend is
+        # down, so a gap down cannot take the full book with it.
+        sma_sum = sum(self.closes[-SMA_WIN:])
+        uptrend = close_raw * SMA_WIN > sma_sum
+        lot_cap = MAX_LOTS if uptrend else LOT_CAP_DOWN
         if behind:
             if self.lots:
                 ep, _q = self.lots[0]
@@ -235,7 +243,7 @@ class Bot:
                     return [o] if o else []
             dip_num = TICK_DIP_DEN if desperate else TICK_DIP_NUM
             if (close_raw * TICK_DIP_DEN <= high * dip_num
-                    and state.cash >= LOT_USD * 1000000 and len(self.lots) < MAX_LOTS):
+                    and state.cash >= LOT_USD * 1000000 and len(self.lots) < lot_cap):
                 o = self._buy(state, LOT_USD)
                 return [o] if o else []
             return []
@@ -245,14 +253,17 @@ class Bot:
             if (close_raw - ep) * 1000 >= ep * 2 or (ep - close_raw) * 100 >= ep:
                 o = self._sell_value(state, LOT_USD)
                 return [o] if o else []
-        # trend gate: uptrend when close beats the 60-bar average.
-        sma_sum = sum(self.closes[-SMA_WIN:])
-        uptrend = close_raw * SMA_WIN > sma_sum
+        # trend gate: uptrend when close beats the 60-bar average
+        # (uptrend/sma_sum were computed at the top of this method).
         gate_ok = (uptrend or self.last_entry is None
                    or close_raw > self.last_entry)
+        # bounce: only buy a bar that ticked up off its low (no buying into
+        # a still-falling bar) — the cold-start backtest showed dip-buys on
+        # falling bars are what bleed in crash windows (worst -$13.53).
+        bounced = close_raw > self.closes[-2]
         if (close_raw * LIVE_DIP_DEN <= high * LIVE_DIP_NUM
-                and state.cash >= LOT_USD * 1000000 and len(self.lots) < MAX_LOTS
-                and gate_ok):
+                and state.cash >= LOT_USD * 1000000 and len(self.lots) < lot_cap
+                and gate_ok and bounced):
             self.last_entry = close_raw
             o = self._buy(state, LOT_USD)
             return [o] if o else []
